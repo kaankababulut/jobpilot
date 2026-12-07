@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from decimal import Decimal
@@ -261,3 +262,176 @@ def test_cli_bad_cap_is_a_usage_error(cli, cap):
     with pytest.raises(SystemExit) as e:
         llm.main(["--spend", "--cap", cap])
     assert e.value.code == 2
+
+
+def test_cli_spend_uses_the_config_cap_when_no_cap_is_given(cli, monkeypatch, capsys):
+    monkeypatch.setenv("JOBPILOT_TEST_URL", URL)
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    cfg["outreach"]["monthly_cap_usd"] = "3.25"
+    monkeypatch.setattr(llm, "read_config", lambda: cfg)
+    monkeypatch.setattr(llm, "connect", lambda url, read_only=False: FakeConn((Decimal("1.5"), 3, 1)))
+    assert llm.main(["--spend", "--url-env", "JOBPILOT_TEST_URL"]) == 0
+    assert capsys.readouterr().out.strip() == "This month (UTC): $1.5000 of $3.25 cap (3 calls, 1 errors)"
+
+
+def test_cli_cap_flag_overrides_the_config(cli, monkeypatch, capsys):
+    monkeypatch.setenv("JOBPILOT_TEST_URL", URL)
+    monkeypatch.setattr(llm, "read_config", lambda: pytest.fail("the config should not be read"))
+    monkeypatch.setattr(llm, "connect", lambda url, read_only=False: FakeConn((Decimal("0"), 0, 0)))
+    assert llm.main(["--spend", "--cap", "2", "--url-env", "JOBPILOT_TEST_URL"]) == 0
+    assert "of $2.00 cap" in capsys.readouterr().out
+
+
+def test_cli_bad_config_returns_1_without_connecting(cli, monkeypatch, capsys):
+    monkeypatch.setattr(llm, "read_config", lambda: {})
+    monkeypatch.setattr(llm, "connect", lambda *a, **k: pytest.fail("connect should not be called"))
+    assert llm.main(["--spend"]) == 1
+    assert capsys.readouterr().err.strip() == 'ERROR: config.json: config.json has no "outreach" block'
+
+
+class FakeConn:
+    """Just enough of a psycopg connection for the --spend summary query."""
+    def __init__(self, row):
+        self.row = row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql):
+        return SimpleNamespace(fetchone=lambda: self.row)
+
+
+# --- The config.json "outreach" block ---
+
+def committed_config() -> dict:
+    return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+
+
+def outreach(**changes) -> dict:
+    cfg = committed_config()
+    cfg["outreach"].update(changes)
+    return cfg
+
+
+def test_committed_config_validates():
+    s = llm.outreach_settings(committed_config())
+    assert set(s.models) >= set(llm.PURPOSES) and all(m in PRICES for m in s.models.values())
+    assert s.cap == Decimal("4.50") and s.max_call == Decimal("0.50")
+    assert s.max_tokens == 2000 and s.effort is None
+    assert Path(s.profile_path) == ROOT / "outreach_profile.json"
+
+
+def test_settings_are_frozen():
+    s = llm.outreach_settings(committed_config())
+    with pytest.raises(AttributeError):
+        s.cap = Decimal("5")
+
+
+def test_missing_block_raises():
+    cfg = committed_config()
+    del cfg["outreach"]
+    with pytest.raises(ValueError, match="no \"outreach\" block"):
+        llm.outreach_settings(cfg)
+
+
+@pytest.mark.parametrize("purpose", ["enrich", "draft", "honesty"])
+def test_missing_purpose_raises(purpose):
+    cfg = committed_config()
+    del cfg["outreach"]["models"][purpose]
+    with pytest.raises(ValueError, match=purpose):
+        llm.outreach_settings(cfg)
+
+
+@pytest.mark.parametrize("models", [None, "claude-opus-5-5", ["claude-opus-5-5"]])
+def test_models_not_a_mapping_raises(models):
+    with pytest.raises(ValueError, match="outreach.models"):
+        llm.outreach_settings(outreach(models=models))
+
+
+@pytest.mark.parametrize("model", ["gpt-9", "", None, "claude-opus-5-5 "])
+def test_unpriced_model_raises(model):
+    cfg = committed_config()
+    cfg["outreach"]["models"]["draft"] = model
+    with pytest.raises(ValueError, match="no price"):
+        llm.outreach_settings(cfg)
+
+
+@pytest.mark.parametrize("key", ["monthly_cap_usd", "max_call_usd"])
+@pytest.mark.parametrize("value", [0.5, 4, None, "abc", "", "0", "-1", "NaN", "Infinity"])
+def test_bad_money_raises(key, value):
+    with pytest.raises(ValueError, match=key):
+        llm.outreach_settings(outreach(**{key: value}))
+
+
+@pytest.mark.parametrize("key", ["monthly_cap_usd", "max_call_usd"])
+def test_float_money_is_rejected_even_when_parsed_from_json(key):
+    # what an owner editing the file by hand would write: a JSON number becomes a float, so it must fail
+    text = re.sub(rf'"{key}": "([0-9.]+)"', lambda m: f'"{key}": {m.group(1)}',
+                  (ROOT / "config.json").read_text(encoding="utf-8"))
+    cfg = json.loads(text)
+    assert isinstance(cfg["outreach"][key], float)
+    with pytest.raises(ValueError, match="must be a string"):
+        llm.outreach_settings(cfg)
+
+
+def test_cap_over_the_console_limit_raises():
+    with pytest.raises(ValueError, match="console limit"):
+        llm.outreach_settings(outreach(monthly_cap_usd="5.01"))
+    assert llm.outreach_settings(outreach(monthly_cap_usd="5")).cap == Decimal("5")  # at the limit is fine
+
+
+def test_max_call_over_cap_raises():
+    with pytest.raises(ValueError, match="over monthly_cap_usd"):
+        llm.outreach_settings(outreach(monthly_cap_usd="1.00", max_call_usd="1.01"))
+    assert llm.outreach_settings(outreach(monthly_cap_usd="1", max_call_usd="1")).max_call == Decimal("1")
+
+
+@pytest.mark.parametrize("max_tokens", [0, -5, 2000.0, "2000", None, True])
+def test_bad_max_tokens_raises(max_tokens):
+    with pytest.raises(ValueError, match="max_tokens"):
+        llm.outreach_settings(outreach(max_tokens=max_tokens))
+
+
+@pytest.mark.parametrize("effort", ["", "LOW", "extreme", 3, False])
+def test_bad_effort_raises(effort):
+    with pytest.raises(ValueError, match="effort"):
+        llm.outreach_settings(outreach(effort=effort))
+
+
+@pytest.mark.parametrize("effort", [None, "low", "medium", "high", "xhigh", "max"])
+def test_good_effort_is_kept(effort):
+    assert llm.outreach_settings(outreach(effort=effort)).effort == effort
+
+
+@pytest.mark.parametrize("profile", [None, "", "  ", 7])
+def test_bad_profile_raises(profile):
+    with pytest.raises(ValueError, match="profile"):
+        llm.outreach_settings(outreach(profile=profile))
+
+
+def test_from_config_carries_the_settings(monkeypatch):
+    bot = llm.LLM.from_config(outreach(effort="high"), no_db, client=object())
+    assert (bot.cap, bot.max_call, bot.effort) == (Decimal("4.50"), Decimal("0.50"), "high")
+    assert bot.settings.models["draft"] == "claude-opus-5-5"
+
+
+def test_parse_for_looks_up_the_model_and_max_tokens(monkeypatch):
+    cfg = committed_config()
+    cfg["outreach"]["models"]["enrich"] = "claude-haiku-5-5"
+    bot = llm.LLM.from_config(cfg, no_db, client=object())
+    seen = []
+    monkeypatch.setattr(bot, "parse", lambda *args: seen.append(args) or "ok")
+    assert bot.parse_for("enrich", "s", "u", Facts) == "ok"
+    bot.parse_for("draft", "s", "u", Facts, max_tokens=50)
+    assert seen == [("enrich", "claude-haiku-5-5", "s", "u", Facts, 2000),
+                    ("draft", "claude-opus-5-5", "s", "u", Facts, 50)]
+
+
+def test_parse_for_unknown_purpose_or_no_settings_raises():
+    with pytest.raises(ValueError, match="no model configured"):
+        llm.LLM.from_config(committed_config(), no_db, client=object()).parse_for("spam", "s", "u", Facts)
+    with pytest.raises(ValueError, match="no settings"):
+        llm.LLM(no_db, Decimal("4.5"), Decimal("0.5")).parse_for("draft", "s", "u", Facts)

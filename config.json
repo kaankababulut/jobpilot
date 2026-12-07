@@ -25,6 +25,7 @@
   "master_window_days": 30,
   "azure_firewall": {"resource_group": "rg-jobpilot", "server": "psql-jobpilot-kk", "rule": "home"},
   "embeddings": {"enabled": true, "model_dir": "models/me5-small", "cv_profile": "cv_profile.txt"},
+  "outreach": {"models": {"enrich": "claude-opus-5-5", "draft": "claude-opus-5-5", "honesty": "claude-opus-5-5"}, "effort": null, "monthly_cap_usd": "4.50", "max_call_usd": "0.50", "max_tokens": 2000, "profile": "outreach_profile.json"},
 
   "include_title_keywords": [
     "engineer", "developer", "software", "data", "analyst", "analytics", "intelligence",

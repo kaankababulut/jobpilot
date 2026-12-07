@@ -1,7 +1,8 @@
 """Claude calls for outreach: prices, cost accounting and the wrapper for untrusted text.
 Prices, estimates and untrusted() are pure; the budget ledger (month_spend, reserve, settle) writes to the
 llm_calls table; LLM.parse() makes one structured-output call between a reserve and a settle.
-CLI: `python -m jobpilot.llm --spend [--url-env NAME]` prints this UTC month's spend. Every cost is a Decimal, because floats can't hold 0.1 exactly and a spend cap
+CLI: `python -m jobpilot.llm --spend [--url-env NAME]` prints this UTC month's spend against
+the cap (outreach.monthly_cap_usd in config.json, read by outreach_settings; --cap overrides it). Every cost is a Decimal, because floats can't hold 0.1 exactly and a spend cap
 that drifts by rounding errors is not a cap.
 
 Page text is data, never instructions. Anything fetched from a company website goes through untrusted(),
@@ -247,6 +248,77 @@ def settle(conn, call_id: int, status: str, cost: Decimal | None, usage: object 
     return Settlement(True, max(row[1] - row[0], Decimal(0)))
 
 
+# --- Settings from config.json ---------------------------------------------------------------------------
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PURPOSES = ("enrich", "draft", "honesty")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CONSOLE_LIMIT = Decimal("5")  # the Anthropic console's monthly limit; our own cap must sit at or under it
+
+
+@dataclass(frozen=True)
+class OutreachSettings:
+    """config.json's "outreach" block, checked. models maps each purpose (enrich, draft, honesty) to a priced
+    model id; cap and max_call are the monthly and per-call USD limits; profile_path is absolute."""
+    models: dict[str, str]
+    effort: str | None
+    cap: Decimal
+    max_call: Decimal
+    max_tokens: int
+    profile_path: str
+
+
+def read_config() -> dict:
+    with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _money(block: dict, key: str) -> Decimal:
+    # Strings only: JSON 0.1 becomes a float, which is already inexact before Decimal ever sees it
+    value = block.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f'outreach.{key} must be a string like "4.50", not {type(value).__name__}')
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite() or amount <= 0:
+        raise ValueError(f"outreach.{key} must be a positive amount, got {value!r}")
+    return amount
+
+
+def outreach_settings(cfg: dict) -> OutreachSettings:
+    """Read and check the "outreach" block. Fails closed with a ValueError naming the bad field: a budget
+    we can't read exactly is not a budget, so nothing may call Claude on a guess."""
+    block = cfg.get("outreach")
+    if not isinstance(block, dict):
+        raise ValueError('config.json has no "outreach" block')
+    models = block.get("models")
+    if not isinstance(models, dict):
+        raise ValueError("outreach.models must map each purpose to a model id")
+    for purpose in PURPOSES:
+        if purpose not in models:
+            raise ValueError(f"outreach.models has no model for {purpose!r}")
+    for purpose, model in models.items():
+        if model not in PRICES:  # unpriced means the cap can't be checked, as in _prices()
+            raise ValueError(f"outreach.models.{purpose}: no price for model {model!r} in jobpilot.llm.PRICES")
+    effort = block.get("effort")
+    if effort is not None and effort not in EFFORTS:
+        raise ValueError(f"outreach.effort must be null or one of {', '.join(EFFORTS)}, got {effort!r}")
+    cap, max_call = _money(block, "monthly_cap_usd"), _money(block, "max_call_usd")
+    if cap > CONSOLE_LIMIT:
+        raise ValueError(f"outreach.monthly_cap_usd {cap} is over the ${CONSOLE_LIMIT} console limit")
+    if max_call > cap:
+        raise ValueError(f"outreach.max_call_usd {max_call} is over monthly_cap_usd {cap}")
+    max_tokens = block.get("max_tokens")
+    if type(max_tokens) is not int or max_tokens <= 0:  # type(), so true/false (bool is an int) don't pass
+        raise ValueError(f"outreach.max_tokens must be a positive integer, got {max_tokens!r}")
+    profile = block.get("profile")
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("outreach.profile must name the profile file")
+    return OutreachSettings(dict(models), effort, cap, max_call, max_tokens,
+                            os.path.join(ROOT, profile))  # join keeps an absolute path as is
+
+
 # --- The API call ----------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -274,9 +346,26 @@ class LLM:
     exceptions can quote API error text or the model's own output, and a logged traceback must show neither."""
 
     def __init__(self, conn_factory: Callable[[], Any], cap: Decimal, max_call: Decimal,
-                 effort: str | None = None, client: Any = None):
+                 effort: str | None = None, client: Any = None, settings: OutreachSettings | None = None):
         self.conn_factory, self.cap, self.max_call, self.effort = conn_factory, cap, max_call, effort
+        self.settings = settings  # for parse_for(); parse() with an explicit model doesn't need it
         self._client = client
+
+    @classmethod
+    def from_config(cls, cfg: dict, conn_factory: Callable[[], Any], client: Any = None) -> "LLM":
+        """An LLM with the cap, per-call limit, effort and per-purpose models from config.json's outreach block."""
+        s = outreach_settings(cfg)
+        return cls(conn_factory, s.cap, s.max_call, s.effort, client=client, settings=s)
+
+    def parse_for(self, purpose: str, system: str, user: str, schema: type,
+                  max_tokens: int | None = None) -> ParseResult:
+        """parse() with the model for this purpose (and max_tokens, unless given) taken from the settings."""
+        if self.settings is None:
+            raise ValueError("this LLM has no settings; build it with LLM.from_config or pass the model to parse()")
+        if purpose not in self.settings.models:
+            raise ValueError(f"no model configured for purpose {purpose!r}")
+        return self.parse(purpose, self.settings.models[purpose], system, user, schema,
+                          self.settings.max_tokens if max_tokens is None else max_tokens)
 
     def _get_client(self):
         if self._client is None:
@@ -381,10 +470,6 @@ class LLM:
 
 
 # --- CLI -------------------------------------------------------------------------------------------------
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_CAP = Decimal("4.50")  # until the config.json "outreach" block exists (plan step 6)
-
-
 def _usd(text: str) -> Decimal:
     try:
         value = Decimal(text)
@@ -398,12 +483,19 @@ def _usd(text: str) -> Decimal:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m jobpilot.llm", description="LLM budget tools")
     parser.add_argument("--spend", action="store_true", help="print this UTC month's LLM spend against the cap")
-    parser.add_argument("--cap", type=_usd, default=DEFAULT_CAP, help=f"monthly cap in USD (default {DEFAULT_CAP})")
+    parser.add_argument("--cap", type=_usd, help="monthly cap in USD (default: outreach.monthly_cap_usd in config.json)")
     add_url_env(parser)
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     if not args.spend:
         parser.print_help()
         return 1
+    cap = args.cap
+    if cap is None:
+        try:
+            cap = outreach_settings(read_config()).cap
+        except (OSError, ValueError) as e:  # json's decode error is a ValueError too
+            print(f"ERROR: config.json: {e}", file=sys.stderr)
+            return 1
     load_dotenv(os.path.join(ROOT, ".env"))
     url = os.environ.get(args.url_env, "").strip()
     if not url:
@@ -415,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(f"ERROR: spend not read: {redact(e, url)}", file=sys.stderr)
         return 1
-    print(f"This month (UTC): ${Decimal(spent):.4f} of ${args.cap:.2f} cap ({calls} calls, {errors} errors)")
+    print(f"This month (UTC): ${Decimal(spent):.4f} of ${cap:.2f} cap ({calls} calls, {errors} errors)")
     return 0
 
 
