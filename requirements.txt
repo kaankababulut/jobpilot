@@ -1,5 +1,8 @@
 -r requirements-api.txt
 -r requirements-embed.txt
+# Claude SDK for outreach (jobpilot.llm imports it lazily). Pinned exactly and kept out of
+# requirements-api.txt, so the API image never installs it.
+anthropic==2.14.0
 httpx>=0.27
 openpyxl>=3.1
 pytest>=8

@@ -1,15 +1,32 @@
 """Claude calls for outreach: prices, cost accounting and the wrapper for untrusted text.
 Prices, estimates and untrusted() are pure; the budget ledger (month_spend, reserve, settle) writes to the
-llm_calls table; the API call comes in a later step. Every cost is a Decimal, because floats can't hold 0.1 exactly and a spend cap
+llm_calls table; LLM.parse() makes one structured-output call between a reserve and a settle.
+CLI: `python -m jobpilot.llm --spend [--url-env NAME]` prints this UTC month's spend. Every cost is a Decimal, because floats can't hold 0.1 exactly and a spend cap
 that drifts by rounding errors is not a cap.
 
 Page text is data, never instructions. Anything fetched from a company website goes through untrusted(),
 which wraps it in <untrusted_page> and neutralises < and >, so the page can't close the tag and pose as
 our own prompt. The system prompt tells the model that whatever is inside the tag is only material to read."""
+import argparse
+import json
+import os
 import re
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
+
+from jobpilot.db import connect, redact
+from jobpilot.migrate import add_url_env
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # same fallback as job_searcher: env vars set by hand still work
+    def load_dotenv(*args, **kwargs): return False
+
+# No top-level `import anthropic`: the API image doesn't install the SDK, and importing jobpilot.llm (for
+# prices or the ledger) must never need it. LLM.parse() imports it when it actually calls Claude.
 
 
 class UnknownModel(ValueError):
@@ -26,7 +43,8 @@ class LedgerBusy(RuntimeError):
 
 
 class LLMError(Exception):
-    """The API call failed (status, connection or timeout error); the ledger row records the error type."""
+    """The call failed (status, connection or timeout error, a refusal, a cut-off answer, or no key);
+    the ledger row, if one was reserved, records the error type."""
 
 
 # USD per 1M tokens, by exact model id. Taken from Anthropic's pricing page on 2026-11-26.
@@ -120,12 +138,15 @@ LEDGER_LOCK = 0x4A504C4C4D000001
 
 # The current UTC month as a range on created_at. A range (not date_trunc on the column) lets Postgres use
 # llm_calls_created_idx. AT TIME ZONE 'UTC' makes the bounds the same whatever the session's TimeZone.
-MONTH_SPEND_SQL = """
-SELECT COALESCE(sum(CASE WHEN status = 'reserved' THEN est_cost_usd ELSE cost_usd END), 0)
-FROM llm_calls
+THIS_MONTH = """
 WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
   AND created_at < (date_trunc('month', now() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC'
 """
+SPEND_EXPR = "COALESCE(sum(CASE WHEN status = 'reserved' THEN est_cost_usd ELSE cost_usd END), 0)"
+MONTH_SPEND_SQL = f"SELECT {SPEND_EXPR} FROM llm_calls {THIS_MONTH}"
+# for the --spend CLI; calls and errors are counted like llm_spend_monthly (refused rows aren't calls)
+MONTH_SUMMARY_SQL = (f"SELECT {SPEND_EXPR}, count(*) FILTER (WHERE status <> 'refused'), "
+                     f"count(*) FILTER (WHERE status = 'error') FROM llm_calls {THIS_MONTH}")
 INSERT_CALL_SQL = """
 INSERT INTO llm_calls (purpose, model, status, est_cost_usd, cost_usd) VALUES (%s, %s, %s, %s, %s) RETURNING id
 """
@@ -224,3 +245,179 @@ def settle(conn, call_id: int, status: str, cost: Decimal | None, usage: object 
     if row is None:
         return Settlement(False)
     return Settlement(True, max(row[1] - row[0], Decimal(0)))
+
+
+# --- The API call ----------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ParseResult:
+    """One successful call: the validated Pydantic object, its llm_calls id, the real cost, and how far that
+    cost went over the reserved estimate (0 normally; worth logging when it isn't)."""
+    parsed: Any
+    call_id: int
+    cost: Decimal
+    overrun: Decimal
+
+
+# These stop reasons mean the answer is unusable, but the tokens were still billed
+BAD_STOPS = ("refusal", "max_tokens")
+
+
+class LLM:
+    """Structured-output calls to Claude, each booked in the llm_calls ledger: reserve, call, settle.
+    conn_factory is a zero-argument callable returning a new psycopg connection (e.g. lambda: connect(url)).
+    reserve and settle each get their own short connection rather than one held open through the call,
+    so a connection dropped during a slow call can't stop the settle. client is for tests (a real SDK client
+    over a mock transport); without it the real client is built on first use. effort, when set, is sent as
+    output_config.effort.
+    Every LLMError is raised outside any `except` block, so it carries no __cause__ or __context__: the SDK's
+    exceptions can quote API error text or the model's own output, and a logged traceback must show neither."""
+
+    def __init__(self, conn_factory: Callable[[], Any], cap: Decimal, max_call: Decimal,
+                 effort: str | None = None, client: Any = None):
+        self.conn_factory, self.cap, self.max_call, self.effort = conn_factory, cap, max_call, effort
+        self._client = client
+
+    def _get_client(self):
+        if self._client is None:
+            import anthropic
+            # The SDK reads ANTHROPIC_API_KEY itself; we only ever check that it is there.
+            # No SDK retries: each retry of a timed-out call could be billed again, while the ledger holds only
+            # one estimate, so retries could triple a cost the cap never saw. A failed call fails once (a 429 or
+            # 5xx at cost 0, a timeout at its estimate); the caller retries later through a new reservation.
+            # 180 s, because without retries one slow Opus answer must still fit in a single attempt.
+            self._client = anthropic.Anthropic(timeout=180, max_retries=0)
+        return self._client
+
+    def _settle(self, call_id: int, status: str, cost: Decimal | None, **fields) -> Settlement:
+        with self.conn_factory() as conn:
+            return settle(conn, call_id, status, cost, **fields)
+
+    def parse(self, purpose: str, model: str, system: str, user: str, schema: type, max_tokens: int) -> ParseResult:
+        """One call whose answer must validate against the Pydantic model `schema`. Raises BudgetExceeded
+        (no API call made), LLMError (the call failed; the ledger row says why), or UnknownModel.
+        Only token counts, cost, stop reason, error type and request id are recorded: never the prompt or answer.
+        No thinking, temperature, top_p or top_k are sent (Opus 5.5 rejects them)."""
+        if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+            raise LLMError("ANTHROPIC_API_KEY is not set")  # checked before booking anything
+        try:
+            import anthropic
+        except ImportError:
+            anthropic = None
+        if anthropic is None:
+            raise LLMError("the anthropic package is not installed (pip install -r requirements.txt)")
+        client = self._get_client()  # before reserve(), so a client that can't be built books nothing
+        # The same JSON-schema format the SDK's messages.parse() builds, but sent through create(): parse()
+        # validates the answer inside the SDK and raises pydantic's error (which quotes the model's text) before
+        # we could read stop_reason or usage. With create() we read those first and validate ourselves.
+        output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": anthropic.transform_schema(schema)}}
+        if self.effort:
+            output_config["effort"] = self.effort
+        # the schema travels with the prompt and is billed as input, so it counts toward the estimate
+        chars = len(system) + len(user) + len(json.dumps(output_config["format"]["schema"]))
+        est = estimate_cost(chars, max_tokens, model)
+        with self.conn_factory() as conn:
+            call_id = reserve(conn, purpose, model, est, self.cap, self.max_call)  # BudgetExceeded passes through
+        kwargs: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system,
+                                  "messages": [{"role": "user", "content": user}], "output_config": output_config}
+        # The except blocks only note what happened; the settle runs after the try, so that neither the settle's
+        # own error (if the database fails) nor our LLMError can carry the SDK's exception as __context__.
+        failure = None  # (cost, error_type, request_id, message)
+        try:
+            # raw: the JSON body as received, so even a body the SDK couldn't model still gives us usage to settle
+            raw = client.messages.with_raw_response.create(**kwargs)
+        except anthropic.APIStatusError as e:
+            # the API answered with an error (incl. 429 RateLimitError): nothing was billed
+            name = type(e).__name__
+            failure = (Decimal(0), name, getattr(e, "request_id", None),
+                       f"Claude API error: {name} (HTTP {getattr(e, 'status_code', '?')})")
+        except anthropic.APIConnectionError as e:
+            # no answer (incl. APITimeoutError): we can't tell whether it was billed, so the estimate stays
+            failure = (None, type(e).__name__, None, f"Claude API not reached: {type(e).__name__}")
+        except Exception as e:
+            self._settle(call_id, "error", None, error_type=type(e).__name__)
+            raise
+        if failure is not None:
+            cost, error_type, request_id, message = failure
+            # if this settle fails, the row stays 'reserved' and keeps counting at its estimate: safe
+            self._settle(call_id, "error", cost, error_type=error_type, request_id=request_id)
+            raise LLMError(message)
+        return self._read(raw, call_id, model, schema)
+
+    def _read(self, raw: Any, call_id: int, model: str, schema: type) -> ParseResult:
+        """Settle a call the API answered: usage and stop_reason from the raw JSON body, then validation."""
+        request_id = getattr(raw, "request_id", None)
+        usage = stop = cost = parsed = None  # cost None keeps the estimate if usage can't be read
+        body: Any = {}
+        error = None
+        try:
+            body = raw.json()
+            usage, stop = body.get("usage"), body.get("stop_reason")
+            # without both token counts the real cost is unknown: keep the estimate, never price it at $0
+            if not (isinstance(usage, Mapping)
+                    and all(isinstance(usage.get(k), int) for k in ("input_tokens", "output_tokens"))):
+                raise ValueError("no token counts in the response")
+            cost = cost_of(usage, model)
+        except Exception:
+            usage, cost, error = None, None, "invalid_output"
+        if error is None and stop in BAD_STOPS:
+            error = f"stop:{stop}"  # cut off or refused: unusable, and not worth validating
+        if error is None:
+            # the first text block, as the SDK's parsed_output takes it
+            texts = [b.get("text") for b in body.get("content") or [] if isinstance(b, Mapping) and b.get("type") == "text"]
+            if not texts:
+                error = "no_parsed_output"
+            else:
+                try:
+                    parsed = schema.model_validate_json(texts[0])
+                except Exception:  # pydantic's ValidationError quotes the model's output, so only its kind is kept
+                    error = "invalid_output"
+        if error:
+            # an answer we can't use was still billed, so it is settled at its real cost when we know it
+            self._settle(call_id, "error", cost, usage=usage, stop_reason=stop, error_type=error, request_id=request_id)
+            raise LLMError(f"Claude returned no usable answer ({error})")
+        done = self._settle(call_id, "ok", cost, usage=usage, stop_reason=stop, request_id=request_id)
+        return ParseResult(parsed, call_id, cost, done.overrun)
+
+
+# --- CLI -------------------------------------------------------------------------------------------------
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_CAP = Decimal("4.50")  # until the config.json "outreach" block exists (plan step 6)
+
+
+def _usd(text: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"not an amount: {text!r}")
+    if not value.is_finite() or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative amount: {text!r}")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m jobpilot.llm", description="LLM budget tools")
+    parser.add_argument("--spend", action="store_true", help="print this UTC month's LLM spend against the cap")
+    parser.add_argument("--cap", type=_usd, default=DEFAULT_CAP, help=f"monthly cap in USD (default {DEFAULT_CAP})")
+    add_url_env(parser)
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.spend:
+        parser.print_help()
+        return 1
+    load_dotenv(os.path.join(ROOT, ".env"))
+    url = os.environ.get(args.url_env, "").strip()
+    if not url:
+        print(f"ERROR: {args.url_env} not set", file=sys.stderr)  # the name only, never a value
+        return 1
+    try:
+        with connect(url, read_only=True) as conn:
+            spent, calls, errors = conn.execute(MONTH_SUMMARY_SQL).fetchone()
+    except Exception as e:
+        print(f"ERROR: spend not read: {redact(e, url)}", file=sys.stderr)
+        return 1
+    print(f"This month (UTC): ${Decimal(spent):.4f} of ${args.cap:.2f} cap ({calls} calls, {errors} errors)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

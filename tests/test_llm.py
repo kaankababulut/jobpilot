@@ -1,10 +1,20 @@
+import json
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
 from jobpilot import llm
 from jobpilot.llm import PRICES, UnknownModel, cost_of, estimate_cost, untrusted
+from tests.fakes import FakeAnthropicClient, message
+
+
+class Facts(BaseModel):
+    summary: str
 
 MODELS = sorted(PRICES)
 MILLION = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
@@ -140,3 +150,114 @@ def test_haiku_estimate_refuses_prompts_beyond_the_priced_tier():
 def test_untrusted_strips_invisible_and_bidi_characters(hidden):
     out = llm.untrusted("https://example.com", f"Hello{hidden} world")
     assert hidden not in out and "Hello world" in out
+
+
+# --- LLM.parse without a database, the import isolation and the --spend CLI ---
+
+ROOT = Path(__file__).resolve().parent.parent
+URL = "postgresql://jobs:s3cretPass@127.0.0.1:5432/jobs"
+
+
+def no_db():
+    pytest.fail("the ledger should not be touched")
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+def test_parse_without_a_key_raises_before_booking_or_calling(monkeypatch, key):
+    if key is None:
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    fake = FakeAnthropicClient(message('{"summary": "x"}'))
+    bot = llm.LLM(no_db, Decimal("4.5"), Decimal("0.5"), client=fake.client)
+    with pytest.raises(llm.LLMError, match="^ANTHROPIC_API_KEY is not set$"):
+        bot.parse("draft", "claude-opus-5-5", "sys", "user", Facts, 100)
+    assert fake.requests == []
+
+
+def test_parse_unknown_model_fails_before_booking(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    fake = FakeAnthropicClient(message('{"summary": "x"}'))
+    with pytest.raises(llm.UnknownModel):
+        llm.LLM(no_db, Decimal("4.5"), Decimal("0.5"), client=fake.client).parse("draft", "gpt-9", "s", "u", Facts, 100)
+    assert fake.requests == []
+
+
+def test_client_that_cannot_be_built_books_nothing(monkeypatch):
+    import anthropic
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+
+    def broken(**kwargs):
+        raise RuntimeError("cannot build")
+    monkeypatch.setattr(anthropic, "Anthropic", broken)
+    with pytest.raises(RuntimeError, match="cannot build"):
+        llm.LLM(no_db, Decimal("4.5"), Decimal("0.5")).parse("draft", "claude-opus-5-5", "s", "u", Facts, 100)
+
+
+def test_default_client_has_no_retries_and_one_long_timeout(monkeypatch):
+    # built only, never used: no request is sent
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    client = llm.LLM(no_db, Decimal("4.5"), Decimal("0.5"))._get_client()
+    assert client.max_retries == 0 and client.timeout == 180
+
+
+def test_estimate_counts_the_schema(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+
+    def record(chars, max_tokens, model):
+        raise LookupError(chars)  # stop before the ledger, carrying the character count out
+    monkeypatch.setattr(llm, "estimate_cost", record)
+    with pytest.raises(LookupError) as e:
+        llm.LLM(no_db, Decimal("4.5"), Decimal("0.5"), client=object()).parse("draft", "m", "ab", "cde", Facts, 100)
+    import anthropic
+    # the schema as sent (the SDK's transform), since that is what is billed
+    assert e.value.args[0] == 5 + len(json.dumps(anthropic.transform_schema(Facts)))
+
+
+@pytest.mark.parametrize("module", ["jobpilot.api", "jobpilot.llm"])
+def test_importing_does_not_load_anthropic(module):
+    # a fresh interpreter, so another test's import can't hide a top-level `import anthropic`
+    code = f"import sys; import {module}; assert 'anthropic' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, timeout=60)
+
+
+def test_llm_imports_without_the_sdk_installed():
+    # sys.modules[name] = None makes `import anthropic` fail, as on a machine (or image) without it
+    code = "import sys; sys.modules['anthropic'] = None; import jobpilot.llm"
+    subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, timeout=60)
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    monkeypatch.setattr(llm, "load_dotenv", lambda *a, **k: False)  # the real .env would set DATABASE_URL
+
+
+def test_cli_without_spend_prints_help_and_returns_1(cli, capsys):
+    assert llm.main([]) == 1
+    assert "--spend" in capsys.readouterr().out
+
+
+def test_cli_unset_env_var_returns_1_without_connecting(cli, monkeypatch, capsys):
+    monkeypatch.delenv("JOBPILOT_TEST_UNSET", raising=False)
+    monkeypatch.setattr(llm, "connect", lambda *a, **k: pytest.fail("connect should not be called"))
+    assert llm.main(["--spend", "--url-env", "JOBPILOT_TEST_UNSET"]) == 1
+    assert capsys.readouterr().err.strip() == "ERROR: JOBPILOT_TEST_UNSET not set"
+
+
+def test_cli_db_error_returns_1_and_hides_the_url(cli, monkeypatch, capsys):
+    monkeypatch.setenv("AZURE_DATABASE_URL", URL)
+
+    def boom(url, read_only=False):
+        raise RuntimeError(f"could not connect to {url} (password s3cretPass rejected)\nsecond line")
+    monkeypatch.setattr(llm, "connect", boom)
+    assert llm.main(["--spend", "--url-env", "AZURE_DATABASE_URL"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: spend not read: RuntimeError")
+    assert URL not in err and "s3cretPass" not in err and "second line" not in err
+
+
+@pytest.mark.parametrize("cap", ["abc", "-1", "NaN"])
+def test_cli_bad_cap_is_a_usage_error(cli, cap):
+    with pytest.raises(SystemExit) as e:
+        llm.main(["--spend", "--cap", cap])
+    assert e.value.code == 2
