@@ -83,6 +83,8 @@ def test_parser_caps_the_text():
     ("http://1.2.3.0x4/", None),
     ("https://example.org:8443/", None),
     ("http://example.org:80/", "example.org"),
+    ("http://example.org:443/", None),   # each scheme on its own port only
+    ("https://example.org:80/", None),
     ("http://example.org:99999/", None),
     ("https://example.xn--p1ai/", "example.xn--p1ai"),
     ("http://localhost/", None),
