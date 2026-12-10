@@ -3,12 +3,13 @@ functions and the write connection are faked, and TestClient runs the app in-pro
 The DB test at the end sends one real button tap through to a throwaway schema (pytest -m db)."""
 import logging
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from jobpilot import api
+from jobpilot import api, companies
 from jobpilot import feedback as fb
 from jobpilot import telegram as tg
 from jobpilot import telegram_webhook as wh
@@ -180,6 +181,85 @@ def test_add_application(client, monkeypatch, conns, result, text):
     assert calls == [("Acme", "Intern", "https://acme.example/1", "manual")]
 
 
+# --- outreach ---
+
+@pytest.mark.parametrize("result, text", [("approved", tg.APPROVED), ("rejected", tg.REJECTED),
+                                          ("already_decided", tg.ALREADY_DECIDED), ("not_pending", tg.NOT_PENDING),
+                                          ("unknown", tg.UNKNOWN_DRAFT)])
+@pytest.mark.parametrize("data, decision", [("oa:9", "approve"), ("or:9", "reject")])
+def test_outreach_decide(client, monkeypatch, conns, result, text, data, decision):
+    calls = fake(monkeypatch, "decide_draft", result)
+    assert post(client, tap(data)).json() == tg.answer_callback("cb7", text)
+    assert calls == [(9, decision)] and len(conns) == 1
+
+
+def test_outreach_decide_unexpected_result_is_a_200_error_toast(client, monkeypatch, conns):
+    fake(monkeypatch, "decide_draft", "something new")
+    r = post(client, tap("oa:9"))
+    assert (r.status_code, r.json()) == (200, tg.answer_callback("cb7", tg.ERROR))
+
+
+@pytest.mark.parametrize("result, text", [
+    ("set", f"{tg.DOMAIN_SET}: #4 acme.example.com"),
+    ("unknown_company", f"{tg.DOMAIN_UNKNOWN_COMPANY} #4"),
+    ("already_set", f"{tg.DOMAIN_ALREADY_SET} (#4)"),
+    ("used_by:12", companies.used_by("acme.example.com", 12)),
+    ("invalid", companies.ERR_INVALID), ("job_board", companies.ERR_JOB_BOARD)])
+def test_set_domain(client, monkeypatch, conns, result, text):
+    calls = fake(monkeypatch, "set_domain", result)
+    r = post(client, msg("/domain 4 https://www.acme.example.com/kariyer"))
+    assert r.json() == tg.send_text(OWNER, text)
+    assert calls == [(4, "https://www.acme.example.com/kariyer")]  # the raw text: set_domain validates it again
+
+
+@pytest.mark.parametrize("text, reply", [("acme.example.com:8080", companies.ERR_INVALID),
+                                         ("jobs.lever.co", companies.ERR_JOB_BOARD)])
+def test_set_domain_bad_input_needs_no_database(client, no_connect, text, reply):
+    assert post(client, msg(f"/domain 4 {text}")).json() == tg.send_text(OWNER, reply)
+
+
+def test_set_domain_never_chains_database_text(client, monkeypatch, conns, caplog):
+    def broken(conn, *args):
+        raise psycopg.errors.UniqueViolation(f"duplicate key value violates unique constraint: {SECRET}")
+    monkeypatch.setattr(fb, "set_domain", broken)
+    with caplog.at_level(logging.INFO, logger="jobpilot.telegram"):
+        r = post(client, msg("/domain 4 acme.example.com"))
+    assert (r.status_code, r.json()) == (200, {})
+    assert "UniqueViolation" in caplog.text and "telegram: domain" in caplog.text
+    assert SECRET not in caplog.text + r.text
+
+
+@pytest.mark.parametrize("error, status", [
+    (psycopg.OperationalError, 503), (psycopg.errors.QueryCanceled, 504)])
+@pytest.mark.parametrize("update", [tap("oa:9"), msg("/domain 4 acme.example.com")], ids=["decide", "domain"])
+def test_outreach_database_errors_retry(client, monkeypatch, conns, error, status, update):
+    def down(conn, *args):
+        raise error("server closed the connection")
+    monkeypatch.setattr(fb, "decide_draft", down)
+    monkeypatch.setattr(fb, "set_domain", down)
+    monkeypatch.setenv("FEEDBACK_DATABASE_URL", URL)
+    assert post(client, update).status_code == status  # non-2xx, so Telegram tries again later
+
+
+@dataclass(frozen=True)
+class NotWiredUp:
+    pass
+
+
+@pytest.mark.parametrize("callback_id, reply", [("cb7", tg.answer_callback("cb7", tg.ERROR)), (None, {})])
+def test_an_action_missing_from_kinds_is_200_not_500(client, monkeypatch, no_connect, caplog, callback_id, reply):
+    # a parser that learns a new action before the webhook does must not KeyError into a 500 (and retries)
+    monkeypatch.setattr(tg, "parse_update", lambda update, owner: tg.Incoming(NotWiredUp(), OWNER, callback_id))
+    with caplog.at_level(logging.INFO, logger="jobpilot.telegram"):
+        r = post(client, tap("u:1"))
+    assert (r.status_code, r.json()) == (200, reply)
+    assert "unhandled action NotWiredUp" in caplog.text
+
+
+def test_every_action_type_has_a_kind():
+    assert set(wh.KINDS) == set(tg.Action.__args__)
+
+
 def test_help_needs_no_database(client, no_connect):
     assert post(client, msg("/help")).json() == tg.send_text(OWNER, tg.HELP)
 
@@ -330,3 +410,19 @@ def test_button_tap_writes_feedback_as_the_feedback_role(pg, client, monkeypatch
     monkeypatch.setattr(wh, "get_write_conn", pg_conn)
     assert post(client, tap(f"u:{job}")).json() == tg.answer_callback("cb7", tg.SAVED_UP)
     assert one(pg, "SELECT label, score_at_label, source FROM feedback WHERE job_id = %s", (job,)) == ("up", 72, "telegram")
+
+
+@pytest.mark.db
+def test_approve_tap_writes_a_decision_as_the_feedback_role(pg, client, monkeypatch):
+    from test_feedback_schema_db import FEEDBACK_ROLE, as_role
+    from test_outreach_schema_db import add_company, add_draft, status
+    draft = add_draft(pg, add_company(pg))
+
+    @contextmanager
+    def pg_conn():
+        with as_role(pg, FEEDBACK_ROLE):
+            yield pg
+    monkeypatch.setattr(wh, "get_write_conn", pg_conn)
+    assert post(client, tap(f"oa:{draft}")).json() == tg.answer_callback("cb7", tg.APPROVED)
+    assert post(client, tap(f"or:{draft}")).json() == tg.answer_callback("cb7", tg.ALREADY_DECIDED)
+    assert status(pg, draft) == "approved"

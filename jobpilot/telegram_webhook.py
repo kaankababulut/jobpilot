@@ -5,7 +5,8 @@ The one route in the API that writes, so it is locked down in layers, all checke
    so a request from anyone else gets 401.
 3. Only updates from TELEGRAM_OWNER_ID in a private chat parse to an action (jobpilot.telegram).
 Writes go through FEEDBACK_DATABASE_URL, which logs in as jobpilot_feedback (migration 004): it can
-write the feedback tables only, never DELETE, and the API's read-only DATABASE_URL stays read-only.
+write the feedback tables (plus an outreach decision and a missing company domain) only, never DELETE,
+and the API's read-only DATABASE_URL stays read-only.
 Hidden from OpenAPI (include_in_schema=False): it's Telegram's endpoint, not a tool for the connector.
 Telegram retries any non-2xx answer, so: database down -> 503/504 (retrying later is right);
 an update we ignore or can't process -> 200 (retrying a poison update forever is not): {}, or for a
@@ -24,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from jobpilot import companies
 from jobpilot import feedback as fb
 from jobpilot import telegram as tg
 from jobpilot.db import connect, redact
@@ -35,7 +37,9 @@ SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 # real updates are a few KB; the cap stops a huge body using up memory once the secret is known
 MAX_BODY = 1_000_000
 KINDS = {tg.Label: "label", tg.Applied: "applied", tg.ListApps: "apps", tg.SetStatus: "status",
-         tg.AddApp: "add", tg.Help: "help"}
+         tg.AddApp: "add", tg.Help: "help", tg.SetDomain: "domain", tg.OutreachDecide: "outreach"}
+DECIDED = {"approved": tg.APPROVED, "rejected": tg.REJECTED, "already_decided": tg.ALREADY_DECIDED,
+           "not_pending": tg.NOT_PENDING, "unknown": tg.UNKNOWN_DRAFT}
 
 
 def _owner_id() -> int | None:
@@ -64,6 +68,10 @@ def handle(incoming: tg.Incoming) -> dict:
     a, chat = incoming.action, incoming.chat_id
     if isinstance(a, tg.Help):  # no database needed
         return tg.send_text(chat, tg.HELP)
+    if isinstance(a, tg.SetDomain):
+        domain, err = companies.parse_owner_domain(a.text)
+        if domain is None:  # a typo or a job board: answered without a database round trip
+            return tg.send_text(chat, err)
     with get_write_conn() as conn:
         if isinstance(a, tg.Label):
             found, _score = fb.set_label(conn, a.job_id, a.label)
@@ -82,7 +90,29 @@ def handle(incoming: tg.Incoming) -> dict:
         if isinstance(a, tg.AddApp):
             app_id, created = fb.add_application(conn, a.company, a.title, a.url, source="manual")
             return tg.send_text(chat, f"Added #{app_id}" if created else f"Already tracked #{app_id}")
+        if isinstance(a, tg.SetDomain):
+            return tg.send_text(chat, _domain_reply(fb.set_domain(conn, a.company_id, a.text), a.company_id, domain))
+        if isinstance(a, tg.OutreachDecide):
+            # an unexpected result is a KeyError, answered as "went wrong" like any other bug
+            return tg.answer_callback(incoming.callback_id, DECIDED[fb.decide_draft(conn, a.draft_id, a.decision)])
     raise TypeError(f"unhandled action {type(a).__name__}")
+
+
+def _domain_reply(result: str, company_id: int, domain: str) -> str:
+    # only our own fixed strings, ids and the parsed domain go into the reply, never database error text
+    if result == "set":
+        return f"{tg.DOMAIN_SET}: #{company_id} {domain}"
+    if result == "unknown_company":
+        return f"{tg.DOMAIN_UNKNOWN_COMPANY} #{company_id}"
+    if result == "already_set":
+        return f"{tg.DOMAIN_ALREADY_SET} (#{company_id})"
+    if result.startswith("used_by:"):
+        return companies.used_by(domain, int(result.removeprefix("used_by:")))
+    if result == "job_board":
+        return companies.ERR_JOB_BOARD
+    if result == "invalid":
+        return companies.ERR_INVALID
+    raise ValueError(result)  # a new result must get its own reply, not a misleading "invalid" (answered 200)
 
 
 async def _read_capped(request: Request) -> bytes | None:
@@ -124,7 +154,10 @@ async def telegram_webhook(request: Request):
     incoming = tg.parse_update(update, owner_id)
     if incoming is None:
         return {}  # someone else, or something we don't handle: 200, so Telegram doesn't retry it
-    kind = KINDS[type(incoming.action)]
+    kind = KINDS.get(type(incoming.action))
+    if kind is None:  # parsed but not wired up here yet: a bug, but not one worth a 500 and Telegram's retries
+        log.warning("telegram: unhandled action %s; answered 200", type(incoming.action).__name__)
+        return tg.answer_callback(incoming.callback_id, tg.ERROR) if incoming.callback_id else {}
     log.info("telegram: %s", kind)
     try:
         return await run_in_threadpool(handle, incoming)

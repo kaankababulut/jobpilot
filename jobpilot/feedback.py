@@ -1,17 +1,23 @@
-"""Write SQL for the Telegram webhook: thumbs up/down on jobs and the application tracker (migration 004).
+"""Write SQL for the Telegram webhook: thumbs up/down on jobs, the application tracker (migration 004),
+and the outreach taps: approve/reject a draft and /domain (migrations 007 and 008).
 Kept apart from queries.py, which stays read-only. Meant to run as the jobpilot_feedback role, which can
-SELECT/INSERT/UPDATE feedback, applications and application_events and only read jobs.
+SELECT/INSERT/UPDATE feedback, applications and application_events and only read jobs; for outreach it can
+read companies, drafts, decisions and outreach_status, INSERT a decision, and fill in a missing company domain.
 Callers own the transaction: nothing here commits, so a function that writes two rows (an application
 and its first event) is all-or-nothing inside the caller's `with conn.transaction():`.
 Values only ever reach Postgres as %s parameters, never pasted into the SQL text."""
 import datetime as dt
 
+from psycopg import errors
 from psycopg.rows import dict_row
+
+from jobpilot.companies import ERR_JOB_BOARD, parse_owner_domain
 
 LABELS = ("up", "down")
 # the same list as the CHECK in 004; the bot's command parser reuses it
 STATUSES = ("applied", "assessment", "interview", "offer", "rejected", "withdrawn")
 CLOSED = ("offer", "rejected", "withdrawn")  # finished, so no longer "open"
+DECISIONS = ("approve", "reject")  # the same list as outreach_decisions' CHECK in 007
 
 
 def set_label(conn, job_id: int, label: str) -> tuple[bool, int | None]:
@@ -128,3 +134,57 @@ def open_applications(conn, limit: int = 20) -> list[dict]:
         return cur.execute("SELECT id, company, title, status, applied_on FROM applications "
                            "WHERE status <> ALL(%s) ORDER BY applied_on DESC, id DESC LIMIT %s",
                            (list(CLOSED), limit)).fetchall()
+
+
+# --- outreach ---
+
+def decide_draft(conn, draft_id: int, decision: str) -> str:
+    """Records my approve/reject tap on a draft card. Returns "approved" or "rejected" when written, else
+    "already_decided" (a second tap, or a replayed update), "not_pending" (blocked, opted out, already
+    contacted, sent, ...) or "unknown" (no such draft). An approve freezes the draft's own text as the final
+    text: the honesty check ran on exactly that text (008 freezes drafts), so it's what may be sent."""
+    if decision not in DECISIONS:
+        raise ValueError(f"decision must be one of {DECISIONS}, not {decision!r}")
+    approve = decision == "approve"
+    # One statement, so "is it pending?" and "write the decision" can't be split by another tap. The status
+    # comes from the view, so every reason not to send (blocked, opted out, ...) is checked in one place.
+    # ON CONFLICT: a concurrent double tap waits on the primary key and then writes nothing, instead of failing.
+    row = conn.execute(
+        "INSERT INTO outreach_decisions (draft_id, decision, final_subject, final_body, via) "
+        "SELECT d.id, %s, CASE WHEN %s THEN d.subject END, CASE WHEN %s THEN d.body END, 'telegram' "
+        "FROM outreach_drafts d JOIN outreach_status s ON s.draft_id = d.id "
+        "WHERE d.id = %s AND s.status = 'pending' "
+        "ON CONFLICT (draft_id) DO NOTHING RETURNING decision", (decision, approve, approve, draft_id)).fetchone()
+    if row:
+        return "approved" if row[0] == "approve" else "rejected"
+    found = conn.execute("SELECT status FROM outreach_status WHERE draft_id = %s", (draft_id,)).fetchone()
+    if found is None:
+        return "unknown"
+    # a sent draft was approved too, but "not pending" says more than "already decided" there
+    return "already_decided" if found[0] in ("approved", "rejected") else "not_pending"
+
+
+def set_domain(conn, company_id: int, text: str) -> str:
+    """/domain <company_id> <domain or URL>: fills in a company's missing domain as 'owner'. Returns "set",
+    "unknown_company", "already_set", "invalid", "job_board" or "used_by:<other company id>". Never
+    overwrites a domain: corrections go through the CLI (companies.set_domain_manual)."""
+    domain, err = parse_owner_domain(text)
+    if domain is None:
+        return "job_board" if err == ERR_JOB_BOARD else "invalid"
+    try:
+        # a savepoint inside a caller's transaction (so a refused UPDATE leaves it usable for the lookups
+        # below), else its own transaction: the webhook calls this with none open, so this commits there
+        with conn.transaction():
+            row = conn.execute("UPDATE companies SET domain = %s, domain_source = 'owner', updated_at = now() "
+                               "WHERE id = %s AND domain IS NULL RETURNING id", (domain, company_id)).fetchone()
+    except errors.UniqueViolation:  # companies.domain is UNIQUE: another company already has it
+        other = conn.execute("SELECT id FROM companies WHERE domain = %s", (domain,)).fetchone()
+        if other is None:  # the other company changed meanwhile; let the webhook answer "went wrong"
+            raise
+        return f"used_by:{other[0]}"
+    except errors.RaiseException:  # 008's guard; WHERE domain IS NULL should stop it first, but just in case
+        return "already_set"
+    if row:
+        return "set"
+    exists = conn.execute("SELECT 1 FROM companies WHERE id = %s", (company_id,)).fetchone()
+    return "already_set" if exists else "unknown_company"

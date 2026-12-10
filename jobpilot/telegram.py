@@ -26,6 +26,7 @@ DOMAIN_SET, DOMAIN_UNKNOWN_COMPANY = "Alan adı kaydedildi ✅", "Bilinmeyen şi
 DOMAIN_ALREADY_SET = "Bu şirketin zaten bir alan adı var"
 APPROVED, REJECTED = "Onaylandı ✅", "Reddedildi ❌"
 ALREADY_DECIDED, NOT_PENDING = "Bu taslak için zaten karar verildi", "Bu taslak onay beklemiyor"
+UNKNOWN_DRAFT = "Bilinmeyen taslak"
 HELP = ("JobPilot commands:\n"
         "/apps - open applications\n"
         "/s <id> <status> [note] - update an application\n"
