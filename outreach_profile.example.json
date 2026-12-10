@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "skills": ["Python", "SQL", "PostgreSQL", "FastAPI", "Docker", "Git", "Power Automate"],
+  "aliases": {"Postgres": "PostgreSQL", "py": "Python"},
+  "languages": [
+    {"name": "English", "level": "C1", "evidence": "Jane Example's fictional IELTS 7.5 (sample entry)"},
+    {"name": "Turkish", "level": "native", "evidence": "native speaker (sample entry)"}
+  ],
+  "facts": [
+    "Jane Example is a fictional final-year computer engineering student at Example University.",
+    "Available for a full-time internship from June (sample fact)."
+  ],
+  "projects": [
+    {
+      "id": "todo-api",
+      "name": "Demo to-do API",
+      "summary_tr": "Testleri ve CI'ı olan, PostgreSQL kullanan küçük bir FastAPI görev listesi servisi (örnek proje).",
+      "summary_en": "A small FastAPI to-do service on PostgreSQL, with tests and CI (sample project).",
+      "skills": ["FastAPI", "PostgreSQL", "Docker", "Git"],
+      "link": "https://example.com/jane-example/todo-api"
+    },
+    {
+      "id": "csv-loader",
+      "name": "CSV to Postgres loader",
+      "summary_tr": "CSV dosyalarını temizleyip PostgreSQL'e yükleyen bir Python betiği (örnek proje).",
+      "summary_en": "A Python script that cleans CSV files and loads them into PostgreSQL (sample project).",
+      "skills": ["Python", "SQL"],
+      "link": null
+    }
+  ]
+}

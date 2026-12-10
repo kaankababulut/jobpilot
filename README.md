@@ -10,7 +10,7 @@ Built by directing AI coding agents (Claude Code) through planning, review and t
 | | |
 |---|---|
 | Jobs in the database | **487**, no duplicates |
-| Automated tests | **666** (546 default + 120 database), run in CI on every pull request |
+| Automated tests | **1,265** (913 default + 352 database), run in CI on every pull request |
 | Cloud load time | **4 min → 19 s** after batching database round trips |
 | Running cost | **$0/month** on Azure free tiers, with a $5 budget alert |
 
@@ -55,6 +55,8 @@ flowchart LR
 5. **Notify.** At 13:30 a Power Automate flow calls the API through a custom connector, checks that today's load arrived and sends my best new matches (score 70+, up to 10) to Telegram.
 6. **Track.** Each job in the alert has 👍 / 👎 / ✅ (applied) buttons. A tap goes to the API's webhook, which checks Telegram's secret header and my user id, then writes to Azure PostgreSQL as `jobpilot_feedback`, a role that can only write the tracker tables. Commands in the same chat: `/apps` (open applications), `/s <id> <status> [note]` (update one), `/add Company | Title | URL` (an application made elsewhere). `GET /applications` serves the tracker to the connector, and the `labelled_jobs` view collects every label as the future eval set for the match score.
 
+**Outreach (in progress).** The next feature emails companies behind my best matches, with my approval for every email. Phase 2, the foundations, is coded and tested: an LLM cost ledger with a hard monthly cap, a polite company-site reader that keeps only role addresses (`ik@`, `kariyer@`, ...) for KVKK, a strictly validated profile for an honesty check, and a schema where one email per company and "only approved drafts get sent" are database constraints. Nothing sends email or calls Claude yet. Details: [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md#outreach-foundations-phase-2).
+
 ## What this project demonstrates
 
 | Area | In this repo |
@@ -63,7 +65,7 @@ flowchart LR
 | Backend | FastAPI with API-key auth that fails closed; read-only enforced in the SQL, the session and the database role; paging; an OpenAPI contract written for LLM tools; a Telegram webhook with a secret header, owner check, body cap and retry-aware status codes |
 | DevOps and cloud | Docker and Docker Compose; GitHub Actions CI with a real Postgres; immutable commit-tagged images; Azure Container Apps and managed PostgreSQL; a least-privilege Entra ID service principal; budget alert, scale to zero and a 1-replica cap |
 | Microsoft Power Platform | Custom connector imported from a generated Swagger 2.0 spec; scheduled Power Automate flow with a freshness check; Copilot Studio agent grounded only on API tools |
-| Testing | 666 pytest tests; database tests in a throwaway schema; snapshot tests that fail if the API contract drifts |
+| Testing | 1,265 pytest tests; database tests in a throwaway schema; snapshot tests that fail if the API contract drifts |
 
 ## Repository layout
 
@@ -81,6 +83,9 @@ flowchart LR
 | `jobpilot/telegram.py`, `jobpilot/telegram_webhook.py` | Telegram update parser and replies (pure); the webhook route |
 | `jobpilot/import_applications.py` | One-off import of my hand-kept applications spreadsheet |
 | `jobpilot/azure_firewall.py` | Points the Azure firewall rule at today's IP before the cloud load |
+| `jobpilot/llm.py` | Outreach: Claude prices, the budget ledger (reserve, then settle), one structured-output call, `--spend` |
+| `jobpilot/site_fetch.py` | Outreach: reads a company's own site politely and keeps only published role addresses |
+| `jobpilot/outreach_profile.py`, `outreach_profile.example.json` | Outreach: my skills, languages and projects, validated; the honesty check's source of truth (the real file is git-ignored) |
 | `docs/openapi.json`, `docs/openapi-v2.json` | API contract snapshots, checked by tests |
 | `tests/` | pytest suite (default and database tests) |
 | `Dockerfile`, `docker-compose.yml` | API image; local PostgreSQL with pgvector |
@@ -101,8 +106,8 @@ python -m jobpilot.backfill       # load Excel files from output/ (safe to re-ru
 Tests:
 
 ```bash
-python -m pytest -q               # 546 default tests: no network, no Docker
-python -m pytest -q -m db         # 120 database tests in a throwaway schema (needs the container)
+python -m pytest -q               # 913 default tests: no network, no Docker
+python -m pytest -q -m db         # 352 database tests in a throwaway schema (needs the container)
 ```
 
 API, locally:
@@ -141,9 +146,18 @@ The scraper itself (`python job_searcher.py`) needs an `APIFY_TOKEN` environment
 | `applications` | application | Status (applied → assessment → interview → offer / rejected / withdrawn); optional `job_id`; `UNIQUE (company, title, applied_on)` |
 | `application_events` | status change | History, for "days from applied to interview" |
 | `labelled_jobs` (view) | labelled job | Explicit label, or 👍 if I applied: the eval set for later matching work |
-| `schema_migrations` | applied migration | Version, name, `applied_at` |
+| `llm_calls` | Claude call | Reserved at a worst-case estimate, then settled (`ok` / `error` / `refused`); `NUMERIC` cost; tokens and ids only, never prompts or answers |
+| `llm_spend_monthly` (view) | UTC month and model | Calls, errors and spend; reserved calls count at their estimate |
+| `companies` | company | `UNIQUE` normalised name and bare domain; `domain_source` says where the domain came from; `opted_out` |
+| `company_jobs` | company–job pair | Links a company to its postings |
+| `company_profiles` | site fetch | What the company's own site said; `contact_email` (a role address only) with `contact_email_url` as evidence |
+| `outreach_drafts` | email draft | Subject, body, language; `honesty_ok` defaults to `FALSE` |
+| `outreach_decisions` | decided draft | Insert-only, one per draft; an approve carries the frozen final text |
+| `outreach_sends` | sent email | `UNIQUE (company_id)`: one email per company; foreign keys allow only an approved draft, to its own address; claimed before SMTP |
+| `outreach_replies` | reply | Kind and time only, never the body or sender |
+| `outreach_status` (view) | draft | Computed status; every "don't send" reason ranks above `approved` |
 
-Migration 002 adds the role `jobpilot_api`: `SELECT` only, read-only by default, at most 5 connections. Migration 004 adds `jobpilot_feedback`: `SELECT`, `INSERT` and `UPDATE` on the three tracker tables, read on `jobs`, no `DELETE`, at most 3 connections.
+Migration 002 adds the role `jobpilot_api`: `SELECT` only, read-only by default, at most 5 connections. Migration 004 adds `jobpilot_feedback`: `SELECT`, `INSERT` and `UPDATE` on the three tracker tables, read on `jobs`, no `DELETE`, at most 3 connections. Migrations 006 and 007 give `jobpilot_api` `SELECT` on the new tables, and give `jobpilot_feedback` read access to companies, drafts, decisions and statuses plus `INSERT` (only) on `outreach_decisions`.
 
 ## Design decisions
 
@@ -161,7 +175,7 @@ The five I'd defend first. The full list, with what I rejected each time, is in 
 
 ## Further reading
 
-- [docs/AZURE_DEPLOY.md](docs/AZURE_DEPLOY.md): Azure resources, deploy and rollback, secrets and rotation, cost guardrails, kill switch, firewall auto-update, tracker setup.
+- [docs/AZURE_DEPLOY.md](docs/AZURE_DEPLOY.md): Azure resources, deploy and rollback, secrets and rotation, cost guardrails, kill switch, firewall auto-update, tracker setup, outreach setup.
 - [docs/COPILOT_STUDIO.md](docs/COPILOT_STUDIO.md): the Power Platform custom connector, the daily Telegram flow and the Copilot Studio agent, step by step.
 - [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md): every design decision, grouped by roadmap step.
 - [learning_log.md](learning_log.md): skills practised, with the file or commit as evidence.
@@ -179,3 +193,5 @@ The five I'd defend first. The full list, with what I rejected each time, is in 
 8. Custom LLM matching agent (Claude tool use) and an MCP server over the same API
 9. Agent evals: answer quality, hallucinated skills, cost per query; Copilot Studio vs the custom agent
 10. Polish; a web frontend if it serves the goal
+
+In progress alongside the roadmap: Outreach. Phase 2 (foundations) is coded; Phase 3 adds the enricher, drafts with an honesty check, Telegram approval, the sender and the reply tracker.

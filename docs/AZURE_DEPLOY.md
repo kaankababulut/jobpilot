@@ -1,6 +1,6 @@
 # Deploy to Azure
 
-Runbook for the cloud half of JobPilot: what exists, how to deploy and roll back, where secrets live, cost guardrails, the kill switch and the tracker setup. Back to the [README](../README.md).
+Runbook for the cloud half of JobPilot: what exists, how to deploy and roll back, where secrets live, cost guardrails, the kill switch, the tracker setup and the outreach setup. Back to the [README](../README.md).
 
 ## What exists
 
@@ -40,6 +40,7 @@ The database lives in Sweden Central because Germany West Central refused new Po
 | Firewall updater client secret | `.env` → `AZURE_CLIENT_SECRET` (expires after 12 months) | `azure_firewall.py` |
 | `telegram-webhook-secret` | Container App → **Secrets** → env var `TELEGRAM_WEBHOOK_SECRET`; my copy in `.env` → `TELEGRAM_WEBHOOK_SECRET` | the webhook; `setWebhook` |
 | `feedback-database-url` (connects as the writer role `jobpilot_feedback`) | Container App → **Secrets** → env var `FEEDBACK_DATABASE_URL` | the webhook only |
+| Anthropic API key (a workspace capped at $5/month) | `.env` → `ANTHROPIC_API_KEY` | `jobpilot/llm.py`, on my PC only |
 
 No secret is in the image, in git or in CI. CI pushes images with the short-lived `GITHUB_TOKEN`.
 
@@ -234,3 +235,37 @@ Re-running is safe: rows already imported are skipped, and a status the bot has 
 3. Run the flow once (**Test** → **Manually**, after the [keyboard edit](COPILOT_STUDIO.md#7-tracker-buttons-in-the-daily-alert)) and tap 👍 under a job → the toast "Saved 👍". Tap 👎 on the same job to see the label change; the latest label wins.
 
 If nothing answers, run the step d script again and read `last_error_message`: 401 means the secret in `.env` (used for `setWebhook`) and in the Container App differ; 503 means a variable is missing in the revision.
+
+## Outreach setup (Phase 2)
+
+One-time setup for the outreach foundations. **Nothing sends email or calls Claude yet**: Phase 2 only adds the schema, the budget ledger, the site reader and the profile. The design is explained in [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md#outreach-foundations-phase-2). From home, so the firewall lets you in (run `python -m jobpilot.azure_firewall` first if your IP changed).
+
+**a) Apply migrations 006 and 007** to both databases. Azure is the source of truth for outreach; the local database gets the same schema for development.
+
+```powershell
+python -m jobpilot.migrate                                # local
+python -m jobpilot.migrate --url-env AZURE_DATABASE_URL   # Azure
+```
+
+**b) Anthropic Console: a capped workspace and a key.**
+
+1. In the Anthropic Console, create a workspace for JobPilot.
+2. Set its monthly spend limit to **$5** and add a spend alert. This is the backstop; the code's own cap (`outreach.monthly_cap_usd`, $4.50 in `config.json`) refuses calls before they reach it.
+3. Create an API key in that workspace. Put it in `.env` as `ANTHROPIC_API_KEY` and nowhere else: never paste it into a chat, a terminal command, a screenshot or a file in git. If it was ever visible, delete it in the Console and create a new one.
+
+**c) Write your profile.** Copy the fictional example and fill it in honestly:
+
+```powershell
+Copy-Item outreach_profile.example.json outreach_profile.json
+```
+
+`outreach_profile.json` is git-ignored. List only skills you can defend in an interview; every project skill and alias must point at a listed skill, or loading fails with the field named. The honesty check in Phase 3 blocks any draft that claims something not in this file.
+
+**d) Check spend.** It prints this UTC month's spend against the cap, read-only:
+
+```powershell
+python -m jobpilot.llm --spend --url-env AZURE_DATABASE_URL   # the ledger that counts
+python -m jobpilot.llm --spend                                # local database
+```
+
+Right after setup it should show `$0.0000` and 0 calls.

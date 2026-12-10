@@ -9,6 +9,8 @@ models/
 .env
 # the CV profile that gets embedded; cv_profile.example.txt shows the shape
 cv_profile.txt
+# the outreach profile drafts are checked against; outreach_profile.example.json shows the shape
+outreach_profile.json
 COPILOT_AGENT_SETUP.md
 
 # Python
